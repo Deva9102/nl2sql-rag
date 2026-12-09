@@ -1,0 +1,9 @@
+# Lightweight: no torch. T5 runs on SageMaker, embeddings and the LLM on Bedrock.
+bedrock-agentcore>=1.0
+strands-agents>=1.0
+boto3>=1.40
+numpy>=1.24
+faiss-cpu>=1.7.4
+langchain-core>=0.2
+sqlalchemy>=2.0
+sqlglot>=23.0
