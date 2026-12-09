@@ -1,0 +1,8 @@
+# Light dependencies for CI: no torch or model downloads needed.
+numpy>=1.24
+faiss-cpu>=1.7.4
+langchain-core>=0.2
+sqlalchemy>=2.0
+sqlglot>=23.0
+pytest>=8.0
+boto3>=1.40
