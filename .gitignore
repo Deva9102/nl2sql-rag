@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.venv/
+models/
+reports/
+data/*.sqlite
+spider/
+.cache/
+*.ipynb_checkpoints
