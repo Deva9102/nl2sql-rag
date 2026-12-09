@@ -53,6 +53,7 @@ def parse_args():
     p.add_argument("--max-output-len", type=int, default=128)
     p.add_argument("--no-amp", action="store_true", help="Disable mixed precision")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--no-resume", action="store_true", help="Start over even if a checkpoint exists")
     return p.parse_args()
 
 
@@ -155,9 +156,22 @@ def main():
 
     # ---- training -------------------------------------------------------------------
     best_dir = os.path.join(args.output_dir, "best")
-    best_val, history = float("inf"), []
+    ckpt_path = os.path.join(args.output_dir, "last_checkpoint.pt")
+    best_val, history, start_epoch = float("inf"), [], 1
+    if os.path.exists(ckpt_path) and not args.no_resume:
+        # Pick up where a disconnected run stopped, at the end of its last finished epoch.
+        ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model"])
+        optimizer.load_state_dict(ckpt["optimizer"])
+        scheduler.load_state_dict(ckpt["scheduler"])
+        scaler.load_state_dict(ckpt["scaler"])
+        best_val, history, start_epoch = ckpt["best_val"], ckpt["history"], ckpt["epoch"] + 1
+        random.setstate(ckpt["py_rng"])
+        torch.set_rng_state(ckpt["torch_rng"].cpu())
+        print(f"Resuming from the end of epoch {ckpt['epoch']} (best validation loss so far {best_val:.4f})")
+        del ckpt
     started = time.time()
-    for epoch in range(1, args.epochs + 1):
+    for epoch in range(start_epoch, args.epochs + 1):
         model.train()
         optimizer.zero_grad(set_to_none=True)
         running = 0.0
@@ -192,7 +206,19 @@ def main():
             tokenizer.save_pretrained(best_dir)
         with open(os.path.join(args.output_dir, "history.json"), "w") as f:
             json.dump(history, f, indent=2)
+        if epoch < args.epochs:
+            tmp = ckpt_path + ".tmp"
+            torch.save({
+                "epoch": epoch, "model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict(), "scaler": scaler.state_dict(),
+                "best_val": best_val, "history": history,
+                "py_rng": random.getstate(), "torch_rng": torch.get_rng_state(),
+            }, tmp)
+            os.replace(tmp, ckpt_path)  # never leave a half-written checkpoint behind
+            print(f"Checkpoint saved; rerun the same command to resume from epoch {epoch + 1}.")
 
+    if os.path.exists(ckpt_path):
+        os.remove(ckpt_path)  # training finished; the large checkpoint is no longer needed
     plot_losses(history, os.path.join(args.output_dir, "loss_curve.png"))
     run = {
         **vars(args),
