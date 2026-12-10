@@ -23,6 +23,7 @@ def test_allows_read_only_queries(sql):
     "SELECT 1; DROP TABLE customers",
     "PRAGMA table_info(customers)",
     "ATTACH DATABASE 'other.db' AS other",
+    "SELECT name FROM customers WHERE city = 'Bos",  # unclosed quote: sqlglot raises TokenError
     "",
 ])
 def test_blocks_everything_else(sql):

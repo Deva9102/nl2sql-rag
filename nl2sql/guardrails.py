@@ -47,8 +47,9 @@ def validate_sql(sql: str, dialect: str | None = "sqlite") -> str:
         raise UnsafeSQLError("The model returned an empty query.")
     try:
         statements = [s for s in sqlglot.parse(sql, read=dialect) if s is not None]
-    except sqlglot.errors.ParseError as e:
-        raise UnsafeSQLError(f"The query could not be parsed: {str(e).splitlines()[0]}") from e
+    except Exception as e:  # ParseError, TokenError (e.g. an unclosed quote), or anything else sqlglot raises
+        message = (str(e).splitlines() or [type(e).__name__])[0]
+        raise UnsafeSQLError(f"The query could not be parsed: {message}") from e
     if len(statements) != 1:
         raise UnsafeSQLError("Only one statement can run at a time.")
     tree = statements[0]
