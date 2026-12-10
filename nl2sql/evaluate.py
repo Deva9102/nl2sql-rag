@@ -73,7 +73,18 @@ def main():
     records = []
     for start in tqdm(range(0, len(examples), args.batch_size), desc="evaluating"):
         batch = examples[start : start + args.batch_size]
-        outputs = pipeline.ask_batch([{"question": e["question"], "database": e["db_id"]} for e in batch])
+        requests = [{"question": e["question"], "database": e["db_id"]} for e in batch]
+        try:
+            outputs = pipeline.ask_batch(requests)
+        except Exception as e:  # never lose a whole run to one bad batch; retry one at a time
+            print(f"Batch at {start} failed ({e}); retrying examples one by one")
+            outputs = []
+            for r in requests:
+                try:
+                    outputs.extend(pipeline.ask_batch([r]))
+                except Exception as err:
+                    outputs.append({"sql": "", "tables": [], "table_ids": [], "executed": False, "rows": [],
+                                    "error": f"Pipeline error: {err}", "timings_ms": {}})
         for ex, out in zip(batch, outputs):
             gold = pipeline.executors[ex["db_id"]].execute(ex["query"])
             schema = schemas[ex["db_id"]]
