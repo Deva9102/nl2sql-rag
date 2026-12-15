@@ -35,6 +35,15 @@ class FakeGenerator:
         self.prompts.extend(prompts)
         return [self.answers.get(p.splitlines()[0], "SELECT 1") for p in prompts]
 
+    def generate_candidates(self, prompts, n):
+        """An answer may be a list of candidates, best first."""
+        self.prompts.extend(prompts)
+        out = []
+        for p in prompts:
+            answer = self.answers.get(p.splitlines()[0], "SELECT 1")
+            out.append((answer if isinstance(answer, list) else [answer])[:n])
+        return out
+
 
 @pytest.fixture
 def embedder():

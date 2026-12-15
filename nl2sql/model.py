@@ -50,7 +50,13 @@ class SQLGenerator:
 
     @torch.no_grad()
     def generate(self, prompts: Sequence[str]) -> list[str]:
-        outputs: list[str] = []
+        return [c[0] for c in self.generate_candidates(prompts, 1)]
+
+    @torch.no_grad()
+    def generate_candidates(self, prompts: Sequence[str], n: int) -> list[list[str]]:
+        """Return the top-n beam search candidates for each prompt, best first."""
+        n = max(1, min(n, self.num_beams))
+        outputs: list[list[str]] = []
         with self._lock:
             for start in range(0, len(prompts), self.batch_size):
                 chunk = list(prompts[start : start + self.batch_size])
@@ -65,8 +71,10 @@ class SQLGenerator:
                     **enc,
                     max_length=self.max_output_len,
                     num_beams=self.num_beams,
+                    num_return_sequences=n,
                     early_stopping=True,
                 )
-                decoded = self.tokenizer.batch_decode(generated, skip_special_tokens=True)
-                outputs.extend(normalize_generated_sql(s) for s in decoded)
+                decoded = [normalize_generated_sql(s)
+                           for s in self.tokenizer.batch_decode(generated, skip_special_tokens=True)]
+                outputs.extend(decoded[i : i + n] for i in range(0, len(decoded), n))
         return outputs

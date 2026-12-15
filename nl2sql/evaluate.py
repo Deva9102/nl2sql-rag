@@ -40,6 +40,9 @@ def parse_args():
     p.add_argument("--embed-model", default="sentence-transformers/all-MiniLM-L6-v2")
     p.add_argument("--top-k", type=int, default=4)
     p.add_argument("--num-beams", type=int, default=5)
+    p.add_argument("--candidates", type=int, default=1,
+                   help="Execution-guided decoding: try the top N beam candidates and keep the first "
+                        "that runs without an error (1 = off)")
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--timeout", type=float, default=10.0)
     p.add_argument("--limit", type=int, default=None, help="Evaluate only the first N examples")
@@ -59,13 +62,15 @@ def main():
     examples = load_spider_split(args.spider_dir, [args.split], schemas)
     if args.limit:
         examples = examples[: args.limit]
-    print(f"Evaluating {len(examples)} examples from {args.split} | retrieval: {use_retrieval}")
+    print(f"Evaluating {len(examples)} examples from {args.split} | retrieval: {use_retrieval}"
+          f" | candidates: {args.candidates}")
 
     generator = SQLGenerator(args.model_dir, num_beams=args.num_beams, batch_size=args.batch_size)
     retriever = None
     if use_retrieval:
         retriever = SchemaRetriever(load_embedder(args.embed_model, str(generator.device)), top_k=args.top_k)
-    pipeline = NL2SQLPipeline(generator, retriever, use_retrieval, row_limit=None, timeout_s=args.timeout)
+    pipeline = NL2SQLPipeline(generator, retriever, use_retrieval, row_limit=None, timeout_s=args.timeout,
+                              num_candidates=args.candidates)
     for db_id in sorted({e["db_id"] for e in examples}):
         url = f"sqlite:///{sqlite_path(args.spider_dir, db_id)}"
         pipeline.register_schema(schemas[db_id], QueryExecutor(url, timeout_s=args.timeout, row_limit=None))
@@ -84,7 +89,8 @@ def main():
                     outputs.extend(pipeline.ask_batch([r]))
                 except Exception as err:
                     outputs.append({"sql": "", "tables": [], "table_ids": [], "executed": False, "rows": [],
-                                    "error": f"Pipeline error: {err}", "timings_ms": {}})
+                                    "error": f"Pipeline error: {err}", "candidate_index": 0,
+                                    "timings_ms": {}})
         for ex, out in zip(batch, outputs):
             gold = pipeline.executors[ex["db_id"]].execute(ex["query"])
             schema = schemas[ex["db_id"]]
@@ -106,6 +112,7 @@ def main():
                 ),
                 "table_recall": needed <= set(out["table_ids"]),
                 "error": out["error"],
+                "candidate_index": out.get("candidate_index", 0),
                 "latency_ms": out["timings_ms"].get("total", 0.0),
             })
 
@@ -118,6 +125,7 @@ def main():
         "split": args.split,
         "use_retrieval": use_retrieval,
         "top_k": args.top_k if use_retrieval else None,
+        "candidates": args.candidates,
         "examples": len(records),
         "scored_examples": len(scored),
         "execution_accuracy": rate([r["execution_match"] for r in scored]),
@@ -130,6 +138,7 @@ def main():
         "table_recall": rate([r["table_recall"] for r in scored]) if use_retrieval else None,
         "avg_tables_in_prompt": round(mean(len(r["tables_in_prompt"]) for r in records), 2),
         "avg_tables_in_db": round(mean(r["tables_in_db"] for r in records), 2),
+        "used_lower_candidate": rate([r["candidate_index"] > 0 for r in scored]),
         "latency_ms_mean": round(mean(latencies), 1),
         "latency_ms_p95": percentile(latencies, 95),
     }

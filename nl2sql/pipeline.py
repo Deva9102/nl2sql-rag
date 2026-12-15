@@ -3,6 +3,10 @@
 question -> retrieve tables (FAISS) -> build prompt -> generate SQL (T5)
          -> guardrails (single read-only SELECT) -> execute (read-only, timeout, row limit)
 
+With num_candidates > 1 the pipeline uses execution-guided decoding: T5 returns its top
+beam search candidates and the first one that passes the guardrails and runs without an
+error is kept. If none runs, the top candidate is returned with its error.
+
 Every step works on a list of requests so evaluation can batch generation on the GPU,
 and a single API call is just a batch of one.
 """
@@ -35,6 +39,7 @@ class NL2SQLPipeline:
         use_retrieval: bool = True,
         row_limit: int | None = 200,
         timeout_s: float = 5.0,
+        num_candidates: int = 1,
     ):
         if use_retrieval and retriever is None:
             raise ValueError("use_retrieval=True needs a SchemaRetriever.")
@@ -43,6 +48,7 @@ class NL2SQLPipeline:
         self.use_retrieval = use_retrieval
         self.row_limit = row_limit
         self.timeout_s = timeout_s
+        self.num_candidates = max(1, num_candidates)
         self.schemas: dict[str, Schema] = {}
         self.executors: dict[str, QueryExecutor] = {}
 
@@ -81,6 +87,9 @@ class NL2SQLPipeline:
         items = [{"execute": True, **r, "timings_ms": {}} for r in requests]
         start = time.perf_counter()
         items = self.chain.invoke(items)
+        for item in items:
+            if item.get("execute_ms") is not None:
+                item["timings_ms"]["execute"] = item["execute_ms"]
         total = (time.perf_counter() - start) * 1000
         for item in items:
             item["timings_ms"]["total"] = round(total / len(items), 1)
@@ -122,34 +131,51 @@ class NL2SQLPipeline:
 
     def _generate(self, items):
         start = time.perf_counter()
-        sqls = self.generator.generate([i["prompt"] for i in items])
-        for item, sql in zip(items, sqls):
-            item["sql"] = normalize_generated_sql(sql)
+        prompts = [i["prompt"] for i in items]
+        if self.num_candidates > 1:
+            candidates = self.generator.generate_candidates(prompts, self.num_candidates)
+        else:
+            candidates = [[sql] for sql in self.generator.generate(prompts)]
+        for item, cands in zip(items, candidates):
+            item["candidates"] = [normalize_generated_sql(c) for c in cands] or [""]
+            item["sql"] = item["candidates"][0]
         self._timed(items, "generate", start)
         return items
 
     def _guard_and_execute(self, items):
         for item in items:
-            item.update(valid=False, executed=False, error=None, columns=[], rows=[], truncated=False)
             executor = self.executors.get(item["database"])
             dialect = DIALECTS.get(executor.dialect) if executor else "sqlite"
-            try:
-                validate_sql(item["sql"], dialect)
-                item["valid"] = True
-            except UnsafeSQLError as e:
-                item["error"] = f"Blocked by guardrails: {e}"
-                continue
-            if item["execute"] and executor is not None:
-                result = executor.execute(item["sql"])
-                item["timings_ms"]["execute"] = result.elapsed_ms
-                item.update(
-                    executed=result.ok,
-                    error=result.error,
-                    columns=result.columns,
-                    rows=result.rows,
-                    truncated=result.truncated,
-                )
+            run = item["execute"] and executor is not None
+            first = None
+            for index, sql in enumerate(item["candidates"]):
+                outcome = self._check(sql, dialect, executor if run else None)
+                outcome["candidate_index"] = index
+                if first is None:
+                    first = outcome
+                if (outcome["executed"] if run else outcome["valid"]):
+                    break  # the first candidate that works wins
+            else:
+                outcome = first  # nothing worked: report the top candidate and its error
+            item.update(outcome)
         return items
+
+    @staticmethod
+    def _check(sql, dialect, executor):
+        """Run one candidate through the guardrails and, if given an executor, the database."""
+        outcome = dict(sql=sql, valid=False, executed=False, error=None, columns=[], rows=[],
+                       truncated=False, execute_ms=None)
+        try:
+            validate_sql(sql, dialect)
+            outcome["valid"] = True
+        except UnsafeSQLError as e:
+            outcome["error"] = f"Blocked by guardrails: {e}"
+            return outcome
+        if executor is not None:
+            result = executor.execute(sql)
+            outcome.update(executed=result.ok, error=result.error, columns=result.columns,
+                           rows=result.rows, truncated=result.truncated, execute_ms=result.elapsed_ms)
+        return outcome
 
     def _public(self, item) -> dict[str, Any]:
         schema = self.schemas[item["database"]]
@@ -165,5 +191,6 @@ class NL2SQLPipeline:
             "columns": item["columns"],
             "rows": item["rows"],
             "truncated": item["truncated"],
+            "candidate_index": item["candidate_index"],
             "timings_ms": item["timings_ms"],
         }
