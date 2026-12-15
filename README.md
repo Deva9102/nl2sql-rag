@@ -2,10 +2,12 @@
 
 Ask a relational database a question in plain English and get back the answer, the SQL behind it and the rows. The project has two layers:
 
-- **A fine-tuned text-to-SQL model.** T5 trained on Spider on SageMaker, with a retrieval layer (embeddings + FAISS) that shows it only the tables that matter. It drafts SQL fast and cheaply from a SageMaker endpoint.
+- **A fine-tuned text-to-SQL model.** T5-base fine-tuned on Spider, with a retrieval layer (embeddings + FAISS) that shows it only the tables that matter, and execution-guided decoding that discards candidate queries that fail to run. The results below come from training on Kaggle GPUs; the same code can train on SageMaker and serve from a SageMaker endpoint.
 - **A data-analyst agent.** A Bedrock LLM built with Strands Agents uses that model as a tool: it drafts SQL, runs it, reads errors or odd results, fixes the query and answers in words. It runs on Amazon Bedrock AgentCore Runtime with AgentCore Memory for follow-up questions, and the same tools are exposed over MCP.
 
-Guardrails make sure only read-only queries ever run, and both layers are evaluated: execution accuracy for SQL, and an LLM-as-a-judge on Bedrock for the agent's written answers.
+Guardrails make sure only read-only queries ever run. The model is evaluated with execution accuracy on Spider's dev set; the agent comes with an evaluation that adds an LLM-as-a-judge on Bedrock.
+
+**Status:** the model is trained and evaluated (results below). The AWS deployment (SageMaker, Bedrock agent, AgentCore) is implemented and unit-tested but has not yet been run on AWS, so it has no results yet.
 
 ## Architecture on AWS
 
@@ -50,29 +52,32 @@ flowchart LR
 
 1. **Schema indexing.** Each table (name plus column names) is embedded with `all-MiniLM-L6-v2` and stored in a FAISS inner-product index, one index per database. Live databases are introspected through SQLAlchemy, including primary and foreign keys.
 2. **Retrieval.** The question is embedded and the top-k tables are retrieved. Tables joined by a foreign key to the top results are added so the model can still write JOINs. Small schemas are passed whole.
-3. **Generation.** T5 reads `translate to SQL: <question>` followed by the retrieved tables, with types and `[PK]` / `[FK -> table.column]` markers, and generates SQL with beam search.
+3. **Generation.** T5 reads `translate to SQL: <question>` followed by the retrieved tables, with types and `[PK]` / `[FK -> table.column]` markers, and generates SQL with beam search. With execution-guided decoding on, it returns its top candidates and the first one that passes the guardrails and runs without an error is kept.
 4. **Guardrails.** `sqlglot` parses the output; anything other than a single SELECT (or UNION, INTERSECT, EXCEPT) is blocked before it reaches the database.
 5. **Execution.** SQLite files open read-only and long queries are interrupted. PostgreSQL queries run in a READ ONLY transaction with a statement timeout. Results are capped at a row limit.
 
 ## Results
 
-Measured on Spider's dev set: 1,034 questions over 20 databases that never appear in training. Fill this table in from `make compare` after training.
+Measured on Spider's dev set: 1,034 questions over 20 databases that never appear in training. Both models are T5-base, trained for 15 epochs at learning rate 1e-4 on one Kaggle T4 GPU (about 7–8 hours each).
 
-| Run | Execution accuracy | Simple queries | JOIN queries | Exact match | Valid SQL | Table recall |
-|---|---|---|---|---|---|---|
-| T5-base, full schema | – | – | – | – | – | – |
-| T5-base + retrieval | – | – | – | – | – | – |
+| Run | Execution accuracy | Simple queries | JOIN queries | Exact match | Valid SQL | Table recall | Tables in prompt |
+|---|---|---|---|---|---|---|---|
+| T5-base, full schema | 47.20% | 63.90% | 21.57% | 38.30% | 66.05% | – | 4.5 |
+| T5-base + retrieval (top-4 tables) | 48.65% | 65.81% | 22.30% | 39.94% | 66.92% | 99.81% | 3.7 |
 
-Agent results on a 100-question sample of the same dev set, from `make eval-agent`:
+Retrieval found every table the answer needed for 99.8% of questions while putting about 18% fewer tables in the prompt, with execution accuracy matching or slightly above the full-schema baseline. Run `scripts/significance.py` on the two runs' predictions to check whether the +1.45 point gap is more than chance.
 
-| | T5 alone | Agent (T5 + Bedrock LLM) |
-|---|---|---|
-| Execution accuracy | – | – |
-| LLM judge: answer correct | n/a | – |
-| Questions the agent fixed after T5 got them wrong | n/a | – |
-| Judge agreement with execution match | n/a | – |
+### How the results got here
+
+The first training run (5 epochs, learning rate 5e-5) reached only 35.7% execution accuracy. Error analysis of the 665 wrong answers showed that it was not truncation (the longest query was far under the output limit) and not retrieval (a needed table was missing only twice). Most failures were schema-linking errors: columns placed on the wrong table or invented outright. The model had made only about 1,200 weight updates and its validation loss was still falling, so it was undertrained. Retraining for 15 epochs at 1e-4 cut validation loss from 0.232 to 0.097 and raised execution accuracy by about 13 points for both models; JOIN accuracy more than tripled (6.6% → 22.3%).
+
+The largest remaining error is queries that don't run (342 of the 531 wrong answers), mostly table aliases attached to the wrong table (`T2.name` where `T2` is not the table with `name`). Execution-guided decoding targets exactly these: `--candidates 5` in `nl2sql.evaluate`, or `notebooks/kaggle_evaluate_egd.ipynb` on Kaggle.
 
 *Execution accuracy* counts a prediction as correct when it returns the same rows as the reference query (row order only matters when the reference uses ORDER BY). *Table recall* is the share of questions where every table the answer needs made it into the prompt.
+
+### Agent (not yet run)
+
+`make eval-agent` evaluates the Bedrock agent against T5 alone on a 100-question sample of the dev set, with execution match and an LLM judge. It needs the AWS setup below and has not been run yet.
 
 ## Quickstart
 
@@ -84,12 +89,13 @@ make demo-db         # builds data/retail.sqlite, a small store database
 
 ### Train and evaluate (GPU)
 
-Download [Spider](https://yale-lily.github.io/spider) and unzip it to `spider/`. The easiest route is `notebooks/train_and_evaluate.ipynb` on Colab. Locally:
+Download [Spider](https://yale-lily.github.io/spider) and unzip it to `spider/`. The reported results were produced on Kaggle with `notebooks/kaggle_train_rag.ipynb`, `notebooks/kaggle_train_baseline.ipynb` and `notebooks/kaggle_evaluate_v2.ipynb` (`notebooks/train_and_evaluate.ipynb` does the same on Colab). Locally:
 
 ```bash
 make train-baseline train-rag     # two models: full schema vs retrieval
 make eval-baseline eval-rag       # writes reports/*/metrics.json and predictions.jsonl
 make compare                      # markdown table of the two runs
+python scripts/significance.py reports/t5-baseline reports/t5-rag   # is the gap real?
 ```
 
 Training uses AdamW with linear warmup and decay, gradient accumulation (effective batch size 32), gradient checkpointing, gradient clipping and mixed precision (bfloat16 where the GPU supports it, otherwise float16 with loss scaling). The best checkpoint by validation loss is kept. Pass `--model google/flan-t5-large` (or any seq2seq checkpoint) to try a bigger model.
@@ -227,8 +233,8 @@ mcp_server/      MCP server for the agent tools
 aws/iam/         IAM policies
 api/main.py      FastAPI service (/query for T5, /agent for the agent)
 app/             Streamlit demo
-scripts/         SageMaker train/deploy, agent evaluation, demo database, run comparison
-notebooks/       Colab training and evaluation
+scripts/         SageMaker train/deploy, agent evaluation, demo database, run comparison, significance test
+notebooks/       Kaggle and Colab training and evaluation
 tests/           Unit tests (CI runs them on every push)
 ```
 
