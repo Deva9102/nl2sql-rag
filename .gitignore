@@ -7,3 +7,4 @@ data/*.sqlite
 spider/
 .cache/
 *.ipynb_checkpoints
+.DS_Store
