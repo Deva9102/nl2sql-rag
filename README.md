@@ -64,14 +64,18 @@ Measured on Spider's dev set: 1,034 questions over 20 databases that never appea
 |---|---|---|---|---|---|---|---|
 | T5-base, full schema | 47.20% | 63.90% | 21.57% | 38.30% | 66.05% | – | 4.5 |
 | T5-base + retrieval (top-4 tables) | 48.65% | 65.81% | 22.30% | 39.94% | 66.92% | 99.81% | 3.7 |
+| Full schema + execution-guided decoding | 53.48% | 69.81% | 28.43% | 42.07% | 78.53% | – | 4.5 |
+| **Retrieval + execution-guided decoding** | **55.90%** | **71.88%** | **31.37%** | **43.81%** | **81.04%** | 99.81% | 3.7 |
 
-Retrieval found every table the answer needed for 99.8% of questions while putting about 18% fewer tables in the prompt, with execution accuracy matching or slightly above the full-schema baseline. Run `scripts/significance.py` on the two runs' predictions to check whether the +1.45 point gap is more than chance.
+Execution-guided decoding (`--candidates 5`) keeps the first of the top 5 beam candidates that runs. It raised the retrieval model by 7.25 points (75 more questions right, none lost; McNemar p < 0.001) and valid SQL from 67% to 81%, with almost no extra latency (about 311 ms vs 297 ms per question). A lower-ranked candidate was used for 14% of questions.
+
+Retrieval found every table the answer needed for 99.8% of questions while putting about 18% fewer tables in the prompt. With plain beam search its gain over the full schema (+1.45 points) is not significant (McNemar p = 0.21). With execution-guided decoding it is +2.42 points (65 vs 40 discordant questions, p = 0.019), significant at 0.05 though not after a strict Bonferroni correction for the three comparisons. Checked with `scripts/significance.py`; produced by `notebooks/kaggle_evaluate_egd.ipynb`.
 
 ### How the results got here
 
 The first training run (5 epochs, learning rate 5e-5) reached only 35.7% execution accuracy. Error analysis of the 665 wrong answers showed that it was not truncation (the longest query was far under the output limit) and not retrieval (a needed table was missing only twice). Most failures were schema-linking errors: columns placed on the wrong table or invented outright. The model had made only about 1,200 weight updates and its validation loss was still falling, so it was undertrained. Retraining for 15 epochs at 1e-4 cut validation loss from 0.232 to 0.097 and raised execution accuracy by about 13 points for both models; JOIN accuracy more than tripled (6.6% → 22.3%).
 
-The largest remaining error is queries that don't run (342 of the 531 wrong answers), mostly table aliases attached to the wrong table (`T2.name` where `T2` is not the table with `name`). Execution-guided decoding targets exactly these: `--candidates 5` in `nl2sql.evaluate`, or `notebooks/kaggle_evaluate_egd.ipynb` on Kaggle.
+With plain beam search, the largest remaining error was queries that don't run (342 of the 531 wrong answers), mostly table aliases attached to the wrong table (`T2.name` where `T2` is not the table with `name`). Execution-guided decoding targets exactly these and cut invalid SQL among wrong answers from 342 to 196. Most of the 456 remaining errors are queries that run but return the wrong rows, or where none of the 5 candidates runs.
 
 *Execution accuracy* counts a prediction as correct when it returns the same rows as the reference query (row order only matters when the reference uses ORDER BY). *Table recall* is the share of questions where every table the answer needs made it into the prompt.
 
